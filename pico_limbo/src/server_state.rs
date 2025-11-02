@@ -2,19 +2,21 @@ use crate::configuration::boss_bar::EnabledBossBarConfig;
 use crate::server::game_mode::GameMode;
 use base64::engine::general_purpose;
 use base64::{Engine, alphabet, engine};
+use blocks_report::InternalMapping;
 use minecraft_packets::play::boss_bar_packet::{BossBarColor, BossBarDivision};
 use minecraft_protocol::prelude::{BinaryReaderError, Dimension};
 use pico_structures::prelude::{Schematic, SchematicError, World, WorldLoadingError};
 use pico_text_component::prelude::{Component, MiniMessageError, parse_mini_message};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::num::TryFromIntError;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::{Component as PathComponent, Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use thiserror::Error;
-use tracing::debug;
+use tracing::{debug, error};
 
 #[derive(Clone)]
 pub struct CompressionSettings {
@@ -91,7 +93,7 @@ pub struct ServerState {
     spawn_position: (f64, f64, f64),
     spawn_rotation: (f32, f32),
     view_distance: i32,
-    world: Option<Arc<World>>,
+    world_manager: WorldManager,
     boundaries: Option<Boundaries>,
     tab_list: Option<TabList>,
     fetch_player_skins: bool,
@@ -185,7 +187,11 @@ impl ServerState {
     }
 
     pub fn world(&self) -> Option<Arc<World>> {
-        self.world.clone()
+        self.world_manager.current_world()
+    }
+
+    pub fn world_manager(&self) -> &WorldManager {
+        &self.world_manager
     }
 
     pub const fn time_world_ticks(&self) -> i64 {
@@ -273,6 +279,8 @@ pub enum ServerStateBuilderError {
     BinaryReader(#[from] BinaryReaderError),
     #[error(transparent)]
     WorldLoading(#[from] WorldLoadingError),
+    #[error(transparent)]
+    WorldManager(#[from] WorldManagerError),
     #[error(transparent)]
     MiniMessage(#[from] MiniMessageError),
     #[error("the configured spawn position Y is below the configured minimum Y position")]
@@ -506,17 +514,10 @@ impl ServerStateBuilder {
 
     /// Finish building, returning an error if any required fields are missing.
     pub fn build(self) -> Result<ServerState, ServerStateBuilderError> {
-        let world = if self.schematic_file_path.is_empty() {
-            None
-        } else {
-            let schematic = time_operation("Loading schematic", || {
-                let internal_mapping = blocks_report::load_internal_mapping()?;
-                let schematic_file_path = PathBuf::from(self.schematic_file_path);
-                Schematic::load_schematic_file(&schematic_file_path, &internal_mapping)
-            })?;
-            let world = time_operation("Loading world", || World::from_schematic(&schematic))?;
-            Some(Arc::new(world))
-        };
+        let world_manager = WorldManager::new_default()?;
+        if !self.schematic_file_path.is_empty() {
+            world_manager.load_initial_world(PathBuf::from(&self.schematic_file_path))?;
+        }
 
         Ok(ServerState {
             forwarding_mode: self.forwarding_mode,
@@ -534,7 +535,7 @@ impl ServerStateBuilder {
             spawn_position: self.spawn_position,
             spawn_rotation: self.spawn_rotation,
             view_distance: self.view_distance,
-            world,
+            world_manager,
             boundaries: self.boundaries,
             tab_list: self.tab_list,
             fetch_player_skins: self.fetch_player_skins,
@@ -564,6 +565,255 @@ fn format_duration(duration: Duration) -> String {
     } else {
         format!("{}ms", duration.as_millis())
     }
+}
+
+#[derive(Clone)]
+struct CachedWorld {
+    display_name: String,
+    world: Arc<World>,
+}
+
+#[derive(Default)]
+struct WorldCacheState {
+    current_world: Option<Arc<World>>,
+    current_name: Option<String>,
+    cached_worlds: HashMap<String, CachedWorld>,
+}
+
+pub struct WorldManager {
+    directory: PathBuf,
+    internal_mapping: Arc<InternalMapping>,
+    state: RwLock<WorldCacheState>,
+}
+
+pub struct WorldSelection {
+    pub display_name: String,
+    pub world: Arc<World>,
+}
+
+#[derive(Debug, Error)]
+pub enum WorldManagerError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    BinaryReader(#[from] BinaryReaderError),
+    #[error(transparent)]
+    Schematic(#[from] SchematicError),
+    #[error(transparent)]
+    WorldLoading(#[from] WorldLoadingError),
+    #[error("World name cannot be empty")]
+    EmptyWorldName,
+    #[error("Invalid world name '{0}'. Use file names without path separators.")]
+    InvalidWorldName(String),
+    #[error("World '{0}' was not found in the worlds directory")]
+    WorldNotFound(String),
+}
+
+impl WorldManager {
+    fn default_directory() -> PathBuf {
+        PathBuf::from("worlds")
+    }
+
+    pub fn new(directory: PathBuf) -> Result<Self, WorldManagerError> {
+        std::fs::create_dir_all(&directory)?;
+        let internal_mapping = blocks_report::load_internal_mapping()?;
+
+        Ok(Self {
+            directory,
+            internal_mapping: Arc::new(internal_mapping),
+            state: RwLock::new(WorldCacheState::default()),
+        })
+    }
+
+    pub fn new_default() -> Result<Self, WorldManagerError> {
+        Self::new(Self::default_directory())
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub fn current_world(&self) -> Option<Arc<World>> {
+        self.state
+            .read()
+            .ok()
+            .and_then(|state| state.current_world.as_ref().map(Arc::clone))
+    }
+
+    pub fn available_worlds(&self) -> Result<Vec<String>, WorldManagerError> {
+        let mut worlds = Vec::new();
+        if self.directory.exists() {
+            for entry in std::fs::read_dir(&self.directory)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    let path = entry.path();
+                    if path
+                        .extension()
+                        .map_or(false, |ext| ext.eq_ignore_ascii_case("schem"))
+                    {
+                        if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+                            worlds.push(stem.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        worlds.sort_unstable();
+        Ok(worlds)
+    }
+
+    pub fn load_initial_world(&self, path: PathBuf) -> Result<(), WorldManagerError> {
+        if path.as_os_str().is_empty() {
+            return Ok(());
+        }
+
+        let resolved_path = self.resolve_initial_path(&path);
+        if !resolved_path.exists() {
+            return Err(WorldManagerError::WorldNotFound(
+                resolved_path.display().to_string(),
+            ));
+        }
+
+        let world = self.load_world_from_path(&resolved_path)?;
+        let display_name = resolved_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map_or_else(|| resolved_path.display().to_string(), str::to_string);
+
+        let mut state = self.state.write().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::Other, "world manager lock poisoned")
+        })?;
+        state.current_world = Some(world.clone());
+        state.current_name = Some(display_name);
+        Ok(())
+    }
+
+    pub fn switch_to_world(&self, name: &str) -> Result<WorldSelection, WorldManagerError> {
+        let sanitized = Self::sanitize_world_name(name)?;
+
+        if let Some(cached) = self
+            .state
+            .read()
+            .ok()
+            .and_then(|state| state.cached_worlds.get(&sanitized.key).cloned())
+        {
+            let mut state = self.state.write().map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::Other, "world manager lock poisoned")
+            })?;
+            state.current_world = Some(Arc::clone(&cached.world));
+            state.current_name = Some(cached.display_name.clone());
+            return Ok(WorldSelection {
+                display_name: cached.display_name,
+                world: cached.world,
+            });
+        }
+
+        let path = self.directory.join(&sanitized.file_name);
+        if !path.exists() {
+            return Err(WorldManagerError::WorldNotFound(sanitized.display_name));
+        }
+
+        let world = self.load_world_from_path(&path)?;
+
+        let mut state = self.state.write().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::Other, "world manager lock poisoned")
+        })?;
+        state.current_world = Some(Arc::clone(&world));
+        state.current_name = Some(sanitized.display_name.clone());
+        state.cached_worlds.insert(
+            sanitized.key,
+            CachedWorld {
+                display_name: sanitized.display_name.clone(),
+                world: Arc::clone(&world),
+            },
+        );
+
+        Ok(WorldSelection {
+            display_name: sanitized.display_name,
+            world,
+        })
+    }
+
+    fn load_world_from_path(&self, path: &Path) -> Result<Arc<World>, WorldManagerError> {
+        let schematic = time_operation("Loading schematic", || {
+            Schematic::load_schematic_file(path, &self.internal_mapping)
+        })?;
+        let world = time_operation("Loading world", || World::from_schematic(&schematic))?;
+        Ok(Arc::new(world))
+    }
+
+    fn resolve_initial_path(&self, provided: &Path) -> PathBuf {
+        if provided.is_absolute() || provided.exists() {
+            return provided.to_path_buf();
+        }
+
+        if provided.components().count() == 1 {
+            return self.directory.join(provided);
+        }
+
+        provided.to_path_buf()
+    }
+
+    fn sanitize_world_name(name: &str) -> Result<SanitizedWorldName, WorldManagerError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(WorldManagerError::EmptyWorldName);
+        }
+
+        let path = Path::new(trimmed);
+        let mut components = path.components();
+        let component = components
+            .next()
+            .ok_or_else(|| WorldManagerError::InvalidWorldName(trimmed.to_string()))?;
+
+        if components.next().is_some() {
+            return Err(WorldManagerError::InvalidWorldName(trimmed.to_string()));
+        }
+
+        if !matches!(component, PathComponent::Normal(_)) {
+            return Err(WorldManagerError::InvalidWorldName(trimmed.to_string()));
+        }
+
+        let file_name = component.as_os_str().to_string_lossy().to_string();
+        let mut file_with_extension = file_name.clone();
+        if !file_with_extension.to_lowercase().ends_with(".schem") {
+            file_with_extension.push_str(".schem");
+        }
+
+        let display_name = Path::new(&file_with_extension)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or(&file_with_extension)
+            .to_string();
+
+        Ok(SanitizedWorldName {
+            key: display_name.to_lowercase(),
+            file_name: file_with_extension,
+            display_name,
+        })
+    }
+}
+
+impl Default for WorldManager {
+    fn default() -> Self {
+        Self::new_default().unwrap_or_else(|error| {
+            error!("Failed to create world manager: {error}");
+            Self {
+                directory: Self::default_directory(),
+                internal_mapping: Arc::new(
+                    blocks_report::load_internal_mapping()
+                        .expect("failed to load internal mapping for world manager"),
+                ),
+                state: RwLock::new(WorldCacheState::default()),
+            }
+        })
+    }
+}
+
+struct SanitizedWorldName {
+    key: String,
+    file_name: String,
+    display_name: String,
 }
 
 fn time_operation<T, F>(operation_name: &str, operation: F) -> T

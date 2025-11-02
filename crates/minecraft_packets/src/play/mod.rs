@@ -26,3 +26,6 @@ pub mod tab_list_packet;
 pub mod update_time_packet;
 
 pub use data::chunk_context::{VoidChunkContext, WorldContext};
+pub mod chat_command_packet;
+pub mod chat_command_signed_packet;
+pub mod chat_message_packet;

@@ -101,7 +101,7 @@ fn safe_f64_to_i32(f: f64) -> Option<i32> {
     }
 }
 
-fn world_position_to_chunk_position(
+pub(crate) fn world_position_to_chunk_position(
     position: (f64, f64),
 ) -> Result<(i32, i32), PacketHandlerError> {
     let chunk_x = safe_f64_to_i32((position.0 / 16.0).floor())

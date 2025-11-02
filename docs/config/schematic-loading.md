@@ -15,6 +15,10 @@ PicoLimbo includes experimental world features that allow you to customize the s
 Load `.schem` files to customize the spawn location. PicoLimbo implements version 2 of
 [SpongePowered's schematic specification](https://github.com/SpongePowered/Schematic-Specification).
 
+Place your schematic files in the repository's `worlds/` directory. The file name is
+used when referencing the world both from the configuration and the in-game `/world`
+command (for example, `spawn.schem` can be selected with `/world spawn`).
+
 :::code-group
 ```toml [server.toml] {2}
 [world.experimental]
