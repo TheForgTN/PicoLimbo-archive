@@ -109,13 +109,14 @@ fn load_world(
     let mut batch = Batch::new();
     let protocol_version = client_state.protocol_version();
 
-    match server_state.world_manager().switch_to_world(requested) {
+    match server_state.world_manager().load_world(requested) {
         Ok(selection) => {
             let WorldSelection {
                 display_name,
                 world,
             } = selection;
             debug!("Switching player to world '{}'", display_name);
+            client_state.set_current_world(Arc::clone(&world));
             send_text(
                 &mut batch,
                 protocol_version,
@@ -126,7 +127,7 @@ fn load_world(
                 client_state,
                 server_state,
                 protocol_version,
-                world,
+                Arc::clone(&world),
             )?;
             send_text(
                 &mut batch,

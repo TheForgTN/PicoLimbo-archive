@@ -94,6 +94,7 @@ pub struct ServerState {
     spawn_rotation: (f32, f32),
     view_distance: i32,
     world_manager: WorldManager,
+    default_world: Option<Arc<World>>,
     boundaries: Option<Boundaries>,
     tab_list: Option<TabList>,
     fetch_player_skins: bool,
@@ -186,8 +187,8 @@ impl ServerState {
         self.view_distance
     }
 
-    pub fn world(&self) -> Option<Arc<World>> {
-        self.world_manager.current_world()
+    pub fn default_world(&self) -> Option<Arc<World>> {
+        self.default_world.as_ref().map(Arc::clone)
     }
 
     pub fn world_manager(&self) -> &WorldManager {
@@ -515,8 +516,11 @@ impl ServerStateBuilder {
     /// Finish building, returning an error if any required fields are missing.
     pub fn build(self) -> Result<ServerState, ServerStateBuilderError> {
         let world_manager = WorldManager::new_default()?;
+        let mut default_world = None;
         if !self.schematic_file_path.is_empty() {
-            world_manager.load_initial_world(PathBuf::from(&self.schematic_file_path))?;
+            let selection =
+                world_manager.load_initial_world(PathBuf::from(&self.schematic_file_path))?;
+            default_world = Some(selection.world);
         }
 
         Ok(ServerState {
@@ -536,6 +540,7 @@ impl ServerStateBuilder {
             spawn_rotation: self.spawn_rotation,
             view_distance: self.view_distance,
             world_manager,
+            default_world,
             boundaries: self.boundaries,
             tab_list: self.tab_list,
             fetch_player_skins: self.fetch_player_skins,
@@ -575,8 +580,6 @@ struct CachedWorld {
 
 #[derive(Default)]
 struct WorldCacheState {
-    current_world: Option<Arc<World>>,
-    current_name: Option<String>,
     cached_worlds: HashMap<String, CachedWorld>,
 }
 
@@ -633,13 +636,6 @@ impl WorldManager {
         &self.directory
     }
 
-    pub fn current_world(&self) -> Option<Arc<World>> {
-        self.state
-            .read()
-            .ok()
-            .and_then(|state| state.current_world.as_ref().map(Arc::clone))
-    }
-
     pub fn available_worlds(&self) -> Result<Vec<String>, WorldManagerError> {
         let mut worlds = Vec::new();
         if self.directory.exists() {
@@ -662,9 +658,9 @@ impl WorldManager {
         Ok(worlds)
     }
 
-    pub fn load_initial_world(&self, path: PathBuf) -> Result<(), WorldManagerError> {
+    pub fn load_initial_world(&self, path: PathBuf) -> Result<WorldSelection, WorldManagerError> {
         if path.as_os_str().is_empty() {
-            return Ok(());
+            return Err(WorldManagerError::EmptyWorldName);
         }
 
         let resolved_path = self.resolve_initial_path(&path);
@@ -683,12 +679,21 @@ impl WorldManager {
         let mut state = self.state.write().map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::Other, "world manager lock poisoned")
         })?;
-        state.current_world = Some(world.clone());
-        state.current_name = Some(display_name);
-        Ok(())
+        state.cached_worlds.insert(
+            display_name.to_lowercase(),
+            CachedWorld {
+                display_name: display_name.clone(),
+                world: Arc::clone(&world),
+            },
+        );
+
+        Ok(WorldSelection {
+            display_name,
+            world,
+        })
     }
 
-    pub fn switch_to_world(&self, name: &str) -> Result<WorldSelection, WorldManagerError> {
+    pub fn load_world(&self, name: &str) -> Result<WorldSelection, WorldManagerError> {
         let sanitized = Self::sanitize_world_name(name)?;
 
         if let Some(cached) = self
@@ -697,11 +702,6 @@ impl WorldManager {
             .ok()
             .and_then(|state| state.cached_worlds.get(&sanitized.key).cloned())
         {
-            let mut state = self.state.write().map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::Other, "world manager lock poisoned")
-            })?;
-            state.current_world = Some(Arc::clone(&cached.world));
-            state.current_name = Some(cached.display_name.clone());
             return Ok(WorldSelection {
                 display_name: cached.display_name,
                 world: cached.world,
@@ -718,10 +718,8 @@ impl WorldManager {
         let mut state = self.state.write().map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::Other, "world manager lock poisoned")
         })?;
-        state.current_world = Some(Arc::clone(&world));
-        state.current_name = Some(sanitized.display_name.clone());
         state.cached_worlds.insert(
-            sanitized.key,
+            sanitized.key.clone(),
             CachedWorld {
                 display_name: sanitized.display_name.clone(),
                 world: Arc::clone(&world),

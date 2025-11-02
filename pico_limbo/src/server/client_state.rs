@@ -1,6 +1,8 @@
 use crate::server::game_profile::GameProfile;
 use minecraft_packets::login::Property;
 use minecraft_protocol::prelude::{ProtocolVersion, State, Uuid};
+use pico_structures::prelude::World;
+use std::sync::Arc;
 use tracing::info;
 
 #[derive(PartialEq, Eq)]
@@ -20,6 +22,7 @@ impl Default for ClientState {
             game_profile: None,
             keep_alive_enabled: KeepAliveStatus::Disabled,
             feet_y: 0.0,
+            current_world: None,
         }
     }
 }
@@ -32,6 +35,7 @@ pub struct ClientState {
     game_profile: Option<GameProfile>,
     keep_alive_enabled: KeepAliveStatus,
     feet_y: f64,
+    current_world: Option<Arc<World>>,
 }
 
 impl ClientState {
@@ -144,5 +148,15 @@ impl ClientState {
 
     pub const fn set_feet_position(&mut self, feet_y: f64) {
         self.feet_y = feet_y;
+    }
+
+    // World selection
+
+    pub fn set_current_world(&mut self, world: Arc<World>) {
+        self.current_world = Some(world);
+    }
+
+    pub fn current_world(&self) -> Option<Arc<World>> {
+        self.current_world.as_ref().map(Arc::clone)
     }
 }
