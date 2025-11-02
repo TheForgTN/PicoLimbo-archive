@@ -127,6 +127,12 @@ pub fn send_play_packets(
     let dimension = server_state.spawn_dimension();
     let reduced_debug_info = server_state.reduced_debug_info();
 
+    if client_state.current_world().is_none() {
+        if let Some(world) = server_state.default_world() {
+            client_state.set_current_world(world);
+        }
+    }
+
     let game_mode = {
         let expected_game_mode = server_state.game_mode();
         let is_spectator = expected_game_mode == GameMode::Spectator;
@@ -215,7 +221,7 @@ pub fn send_play_packets(
         let iter = CircularChunkPacketIterator::new(
             center_chunk,
             view_distance,
-            server_state.world(),
+            client_state.current_world(),
             biome_id,
             dimension,
             protocol_version,

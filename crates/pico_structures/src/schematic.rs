@@ -69,7 +69,22 @@ impl Schematic {
     }
 
     fn validate_version(nbt: &Nbt) -> Result<(), SchematicError> {
-        let version = Self::get_tag_as(nbt, "Version", |t| t.get_int())?;
+        let version = match nbt.find_tag("Version") {
+            Some(tag) => tag
+                .get_int()
+                .ok_or_else(|| SchematicError::IncorrectTagType("Version".to_string()))?,
+            None => {
+                if nbt.find_tag("Palette").is_some() && nbt.find_tag("BlockData").is_some() {
+                    warn!(
+                        "Schematic is missing the Version tag. Assuming version 2 for compatibility."
+                    );
+                    2
+                } else {
+                    return Err(SchematicError::MissingTag("Version".to_string()));
+                }
+            }
+        };
+
         if version != 2 {
             return Err(SchematicError::UnsupportedVersion(version));
         }
@@ -87,7 +102,24 @@ impl Schematic {
         nbt: &Nbt,
         internal_mapping: &InternalMapping,
     ) -> Result<(Vec<InternalId>, InternalId), SchematicError> {
-        let max_schematic_id = Self::get_tag_as(nbt, "PaletteMax", |t| t.get_int())?;
+        let palette_nbt = Self::get_tag_as(nbt, "Palette", |t| t.get_nbt_vec())?;
+        let max_schematic_id = match nbt.find_tag("PaletteMax") {
+            Some(tag) => tag
+                .get_int()
+                .ok_or_else(|| SchematicError::IncorrectTagType("PaletteMax".to_string()))?,
+            None => {
+                let inferred_max = palette_nbt
+                    .iter()
+                    .filter_map(|entry| entry.get_int())
+                    .max()
+                    .unwrap_or(0);
+                warn!(
+                    "Schematic is missing the PaletteMax tag. Inferring {} from palette entries.",
+                    inferred_max
+                );
+                inferred_max
+            }
+        };
         let block_state_lookup = BlockStateLookup::new(internal_mapping);
 
         const AIR_IDENTIFIER: &str = "minecraft:air";
@@ -97,8 +129,6 @@ impl Schematic {
 
         let mut schematic_id_to_internal_id: Vec<InternalId> =
             vec![internal_air_id; (max_schematic_id + 1) as usize];
-
-        let palette_nbt = Self::get_tag_as(nbt, "Palette", |t| t.get_nbt_vec())?;
 
         for block_tag in palette_nbt {
             if let Some(schematic_palette_id) = block_tag.get_int() {
