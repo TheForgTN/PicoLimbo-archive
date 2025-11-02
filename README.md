@@ -66,6 +66,8 @@ MOTD, and more. [View configuration docs](https://picolimbo.quozul.dev/config/in
 ### 🌍 Schematic World (Experimental)
 
 Load a custom world from a schematic file and customize spawn location (1.16+ only).
+Store multiple schematics in the bundled `worlds/` folder and swap between them instantly
+with the in-game `/world <name>` command.
 
 ![PicoLimbo.png](docs/public/PicoLimbo.png)  
 *The screenshot shows just a few of the supported Minecraft versions.*

@@ -67,7 +67,7 @@ teleport_message = "You have reached the bottom of the world."
 [world.experimental]
 # Configure how many chunks are sent to clients
 view_distance = 2
-# Path to schematic file for custom world structures
+# Path to schematic file for custom world structures (relative to the `worlds/` directory)
 # Leave empty to disable schematic loading
 schematic_file = ""
 # Lock the time in the world to `world.time` value
